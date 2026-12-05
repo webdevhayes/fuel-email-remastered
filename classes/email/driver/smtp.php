@@ -30,7 +30,15 @@ class Email_Driver_Smtp extends \Email_Driver
 		// makes sure any open connections will be closed
 		if ($this->smtp_connection)
 		{
-			$this->smtp_disconnect();
+			try
+			{
+				$this->smtp_disconnect();
+			}
+			catch (\Throwable $error)
+			{
+				// Destructors cannot report delivery status; sending already did.
+				$this->smtp_abort();
+			}
 		}
 	}
 
@@ -53,23 +61,11 @@ class Email_Driver_Smtp extends \Email_Driver
 		}
 
 		// something failed
-		catch (\Exception $e)
+		catch (\Throwable $e)
 		{
-			// disconnect if needed
-			if ($this->smtp_connection)
-			{
-				if ($e instanceOf SmtpTimeoutException)
-				{
-					// simply close the connection
-					fclose($this->smtp_connection);
-					$this->smtp_connection = null;
-				}
-				else
-				{
-					// proper close, with a QUIT
-					$this->smtp_disconnect();
-				}
-			}
+			// A failed write may leave the peer inside DATA. Close immediately,
+			// preserving the original failure instead of writing QUIT into data.
+			$this->smtp_abort();
 
 			// rethrow the exception
 			throw $e;
@@ -114,7 +110,9 @@ class Email_Driver_Smtp extends \Email_Driver
 		// Prepare for data sending
 		$this->smtp_send('DATA', 354);
 
-		$lines = explode($this->config['newline'], $message['header'].preg_replace('/^\./m', '..$1', $message['body']));
+		// Normalize message line endings before SMTP transparency. Every line is
+		// dot-stuffed exactly once and sent with the protocol's CRLF separator.
+		$lines = preg_split('/\r\n|\r|\n/', $message['header'].$message['body']);
 
 		foreach($lines as $line)
 		{
@@ -123,7 +121,7 @@ class Email_Driver_Smtp extends \Email_Driver
 				$line = '.'.$line;
 			}
 
-			fputs($this->smtp_connection, $line.$this->config['newline']);
+			static::write_transport($this->smtp_connection, $line."\r\n");
 		}
 
 		// Finish the message
@@ -239,8 +237,28 @@ class Email_Driver_Smtp extends \Email_Driver
 	 */
 	protected function smtp_disconnect()
 	{
-		$this->smtp_send('QUIT', false);
-		fclose($this->smtp_connection);
+		try
+		{
+			$this->smtp_send('QUIT', false);
+		}
+		catch (\Throwable $error)
+		{
+			// DATA has already been accepted. A failed goodbye must not turn a
+			// successful delivery into an application retry and duplicate mail.
+		}
+		finally
+		{
+			$this->smtp_abort();
+		}
+	}
+
+	/** Close a failed connection without writing another protocol command. */
+	protected function smtp_abort()
+	{
+		if (is_resource($this->smtp_connection))
+		{
+			fclose($this->smtp_connection);
+		}
 		$this->smtp_connection = null;
 	}
 
@@ -284,18 +302,28 @@ class Email_Driver_Smtp extends \Email_Driver
 	 *
 	 * @return   mixed                         Result or result number, false when expecting is false
 	 */
-	protected function smtp_send($data, $expecting, $return_number = false)
+	protected function smtp_send(#[\SensitiveParameter] $data, $expecting, $return_number = false)
 	{
+		// Commands are single protocol lines, including the EHLO hostname and
+		// authentication exchanges. This boundary is independent of send(false).
+		if ( ! is_string($data) or preg_match('/[\x00-\x1f\x7f]/', $data))
+		{
+			throw new SmtpCommandFailureException('Invalid control character in SMTP command.');
+		}
 		! is_array($expecting) and $expecting !== false and $expecting = array($expecting);
 
 		stream_set_timeout($this->smtp_connection, $this->config['smtp']['timeout']);
-		if ( ! fputs($this->smtp_connection, $data . $this->config['newline']))
+		try
 		{
-			if($expecting === false)
+			static::write_transport($this->smtp_connection, $data . "\r\n");
+		}
+		catch (\EmailSendingFailedException $error)
+		{
+			if ($expecting === false)
 			{
 				return false;
 			}
-			throw new SmtpCommandFailureException('Failed executing command: '. $data);
+			throw new SmtpCommandFailureException('Failed writing SMTP command.', 0, $error);
 		}
 
 		$info = stream_get_meta_data($this->smtp_connection);
@@ -313,7 +341,11 @@ class Email_Driver_Smtp extends \Email_Driver
 		// Check against expected result
 		if($expecting !== false and ! in_array($number, $expecting))
 		{
-			throw new SmtpCommandFailureException('Got an unexpected response from host on command: ['.$data.'] expecting: '.join(' or ', $expecting).' received: '.$response);
+			$verb = strtoupper(explode(' ', $data, 2)[0]);
+			$label = in_array($verb, array('EHLO', 'HELO', 'HELP', 'STARTTLS', 'AUTH', 'MAIL', 'RCPT', 'DATA', 'QUIT'), true)
+				? $verb : ($data === '.' ? 'end of DATA' : 'authentication exchange');
+			// Never expose commands/credentials or server text that may echo them.
+			throw new SmtpCommandFailureException('Unexpected SMTP reply for '.$label.': expected '.join(' or ', $expecting).', received '.$number.'.');
 		}
 
 		if($return_number)
