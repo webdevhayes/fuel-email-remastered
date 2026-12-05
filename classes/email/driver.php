@@ -288,6 +288,7 @@ abstract class Email_Driver
 	 */
 	public function subject($subject)
 	{
+		static::validate_header_value($subject, 'subject');
 		if ($this->config['encode_headers'])
 		{
 			$subject = $this->encode_mimeheader((string) $subject);
@@ -317,6 +318,10 @@ abstract class Email_Driver
 	 */
 	public function from($email, $name = false)
 	{
+		$address = is_array($email) ? ($email['email'] ?? '') : $email;
+		$display = is_array($email) ? ($email['name'] ?? '') : $name;
+		static::validate_header_value($address, 'sender address');
+		static::validate_header_value($display, 'sender name');
 		if (is_array($email) and isset($email['email']) and isset($email['name']))
 		{
 			$this->config['from'] = $email;
@@ -445,6 +450,7 @@ abstract class Email_Driver
 	 */
 	public function return_path($email)
 	{
+		static::validate_header_value($email, 'return path');
 		$this->config['return_path'] = (string) $email;
 
 		return $this;
@@ -468,6 +474,12 @@ abstract class Email_Driver
 
 		if (isset($email['name']) and isset($email['email']))
 		{
+			static::validate_header_value($email['email'], 'recipient address');
+			static::validate_header_value($email['name'], 'recipient name');
+			if ($this->config['encode_headers'] and ! empty($email['name']))
+			{
+				$email['name'] = $this->encode_mimeheader($email['name']);
+			}
 			$this->{$list}[$email['email']] = $email;
 		}
 		else
@@ -480,6 +492,8 @@ abstract class Email_Driver
 					$name = false;
 				}
 
+				static::validate_header_value($_email, 'recipient address');
+				static::validate_header_value($name, 'recipient name');
 				if ($this->config['encode_headers'] and ! empty($name))
 				{
 					$name = $this->encode_mimeheader($name);
@@ -595,11 +609,13 @@ abstract class Email_Driver
 		{
 			foreach($header as $_header => $_value)
 			{
-				empty($_value) or $this->extra_headers[$_header] = $_value;
+				$this->header($_header, $_value);
 			}
 		}
 		else
 		{
+			static::validate_header_name($header);
+			static::validate_header_value($value, 'custom header');
 			empty($value) or $this->extra_headers[$header] = $value;
 		}
 
@@ -757,9 +773,21 @@ abstract class Email_Driver
 	{
 		$failed = array();
 
-		foreach (array('to', 'cc', 'bcc') as $list)
+		$addresses = array('from' => array($this->config['from']));
+		foreach (array('return_path', 'force_to') as $setting)
 		{
-			foreach ($this->{$list} as $recipient)
+			if ( ! empty($this->config[$setting]))
+			{
+				$addresses[$setting] = array(array('email' => $this->config[$setting], 'name' => false));
+			}
+		}
+		foreach (array('to', 'cc', 'bcc', 'reply_to') as $list)
+		{
+			$addresses[$list] = $this->{$list};
+		}
+		foreach ($addresses as $list => $recipients)
+		{
+			foreach ($recipients as $recipient)
 			{
 				if ( ! filter_var($recipient['email'], FILTER_VALIDATE_EMAIL))
 				{
@@ -774,6 +802,121 @@ abstract class Email_Driver
 		}
 
 		return $failed;
+	}
+
+	/** Reject untrusted header/control syntax before reaching any transport. */
+	protected static function validate_header_value($value, $label, $folded = false)
+	{
+		if ($value !== null and ! is_scalar($value) and ! ($value instanceof \Stringable))
+		{
+			throw new \EmailValidationFailedException('Invalid '.$label.'.');
+		}
+		$value = (string) $value;
+		// Only internally generated MIME headers may contain RFC folding.
+		$check = $folded ? preg_replace('/(?:\r\n|\n)[ \t]+/', '', $value) : $value;
+		if (preg_match('/[\x00-\x08\x0a-\x1f\x7f]/', $check))
+		{
+			throw new \EmailValidationFailedException('Control characters are not allowed in '.$label.'.');
+		}
+	}
+
+	protected static function validate_header_name($name)
+	{
+		if ( ! is_string($name) or ! preg_match('/^[!#$%&\'*+.^_`|~0-9A-Za-z-]+$/D', $name))
+		{
+			throw new \EmailValidationFailedException('Invalid email header name.');
+		}
+	}
+
+	/** Safety checks cannot be disabled with send(false) or validate=false. */
+	protected function validate_message_headers()
+	{
+		if ( ! in_array($this->config['newline'], array("\n", "\r\n"), true))
+		{
+			throw new \EmailValidationFailedException('Email newline must be LF or CRLF.');
+		}
+		foreach (array('charset', 'encoding') as $setting)
+		{
+			if ( ! is_string($this->config[$setting]) or ! preg_match('/^[A-Za-z0-9._-]+$/D', $this->config[$setting]))
+			{
+				throw new \EmailValidationFailedException('Invalid email '.$setting.'.');
+			}
+		}
+		foreach (array('useragent', 'priority', 'return_path', 'force_to') as $setting)
+		{
+			static::validate_header_value($this->config[$setting], $setting);
+		}
+		static::validate_header_value($this->subject, 'subject', true);
+		$addresses = array($this->config['from']);
+		foreach (array('to', 'cc', 'bcc', 'reply_to') as $list)
+		{
+			$addresses = array_merge($addresses, $this->{$list});
+		}
+		foreach ($addresses as $address)
+		{
+			static::validate_header_value($address['email'], 'address');
+			static::validate_header_value($address['name'], 'display name', true);
+			if (strpbrk((string) $address['email'], '<>') !== false)
+			{
+				throw new \EmailValidationFailedException('Address must contain a mailbox without angle brackets.');
+			}
+		}
+		foreach (array('return_path', 'force_to') as $setting)
+		{
+			if (strpbrk((string) $this->config[$setting], '<>') !== false)
+			{
+				throw new \EmailValidationFailedException('Invalid '.$setting.' mailbox.');
+			}
+		}
+		foreach ($this->extra_headers as $name => $value)
+		{
+			static::validate_header_name($name);
+			static::validate_header_value($value, 'custom header');
+		}
+		foreach ($this->attachments as $attachments)
+		{
+			foreach ($attachments as $attachment)
+			{
+				static::validate_header_value($attachment['file'][1], 'attachment filename');
+				static::validate_header_value($attachment['mime'], 'attachment MIME type');
+				static::validate_header_value($attachment['cid'], 'attachment content id');
+				if (strpbrk($attachment['cid'], '<>') !== false)
+				{
+					throw new \EmailValidationFailedException('Invalid attachment content id.');
+				}
+			}
+		}
+	}
+
+	/**
+	 * Native mail/sendmail invoke a shell. Restrict their envelope sender to a
+	 * safe mailbox subset, independently of optional recipient validation.
+	 * Use SMTP when a quoted or otherwise unusual local part is required.
+	 */
+	protected function shell_envelope_sender()
+	{
+		$sender = $this->config['return_path'] !== false ? $this->config['return_path'] : $this->config['from']['email'];
+		if ( ! is_string($sender) or ! preg_match('/^[A-Za-z0-9_.+-]+@[A-Za-z0-9.-]+$/D', $sender) or ! filter_var($sender, FILTER_VALIDATE_EMAIL))
+		{
+			throw new \EmailValidationFailedException('Native mail transport requires a simple valid envelope sender; use SMTP for other mailbox forms.');
+		}
+		return escapeshellarg($sender);
+	}
+
+	/** Write every byte, or report a transport failure without leaking content. */
+	protected static function write_transport($stream, #[\SensitiveParameter] $contents)
+	{
+		$offset = 0;
+		$length = strlen($contents);
+		while ($offset < $length)
+		{
+			$written = @fwrite($stream, substr($contents, $offset));
+			if ($written === false or $written === 0)
+			{
+				throw new \EmailSendingFailedException('Email transport stopped accepting message data.');
+			}
+			$offset += $written;
+		}
 	}
 
 	/**
@@ -813,6 +956,7 @@ abstract class Email_Driver
 		{
 			throw new \FuelException('Cannot send without from address.');
 		}
+		$this->validate_message_headers();
 
 		// Check which validation bool to use
 		is_bool($validate) or $validate = $this->config['validate'];
@@ -1024,11 +1168,12 @@ abstract class Email_Driver
 
 		foreach ($this->attachments[$type] as $attachment)
 		{
+			$filename = addcslashes($attachment['file'][1], '\\"');
 			$return .= '--'.$boundary.$newline;
-			$return .= 'Content-Type: '.$attachment['mime'].'; name="'.$attachment['file'][1].'"'.$newline;
+			$return .= 'Content-Type: '.$attachment['mime'].'; name="'.$filename.'"'.$newline;
 			$return .= 'Content-Transfer-Encoding: base64'.$newline;
 			$type === 'inline' and $return .= 'Content-ID: <'.substr($attachment['cid'], 4).'>'.$newline;
-			$return .= 'Content-Disposition: '.$type.'; filename="'.$attachment['file'][1].'"'.$newline.$newline;
+			$return .= 'Content-Disposition: '.$type.'; filename="'.$filename.'"'.$newline.$newline;
 			$return .= $attachment['contents'].$newline.$newline;
 		}
 
@@ -1111,7 +1256,7 @@ abstract class Email_Driver
 		$encoding = $this->config['encoding'];
 
 		$headers = '';
-		$parts = array('Date', 'Return-Path', 'From', 'To', 'Cc', 'Bcc', 'Reply-To', 'Subject', 'Message-ID', 'X-Priority', 'X-Mailer', 'MIME-Version', 'Content-Type');
+		$parts = array('Date', 'Return-Path', 'From', 'To', 'Cc', 'Bcc', 'Reply-To', 'Subject', 'Message-ID', 'X-Priority', 'X-Mailer', 'MIME-Version', 'Content-Type', 'Content-Transfer-Encoding');
 		$no_bcc and array_splice($parts, 5, 1);
 
 		foreach ($parts as $part)
@@ -1319,7 +1464,7 @@ abstract class Email_Driver
 
 		foreach ($addresses as $recipient)
 		{
-			$recipient['name'] and $recipient['email'] = '"'.$recipient['name'].'" <'.$recipient['email'].'>';
+			$recipient['name'] and $recipient['email'] = '"'.addcslashes($recipient['name'], '\\"').'" <'.$recipient['email'].'>';
 			$return[] = $recipient['email'];
 		}
 

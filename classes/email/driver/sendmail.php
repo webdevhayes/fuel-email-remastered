@@ -32,7 +32,7 @@ class Email_Driver_Sendmail extends \Email_Driver
 		$message = $this->build_message();
 
 		// Open a connection
-		$return_path = ($this->config['return_path'] !== false) ? $this->config['return_path'] : $this->config['from']['email'];
+		$return_path = $this->shell_envelope_sender();
 		$handle = @popen($this->config['sendmail_path'] . " -oi -f ".$return_path." -t", 'w');
 
 		// No connection?
@@ -41,13 +41,17 @@ class Email_Driver_Sendmail extends \Email_Driver
 			throw new \SendmailConnectionException('Could not open a sendmail connection at: '.$this->config['sendmail_path']);
 		}
 
-		// Send the headers
-		fputs($handle, $message['header']);
+		try
+		{
+			static::write_transport($handle, $message['header']);
+			static::write_transport($handle, $message['body']);
+		}
+		finally
+		{
+			$status = pclose($handle);
+		}
 
-		// Send the body
-		fputs($handle, $message['body']);
-
-		if(pclose($handle) === -1)
+		if ($status !== 0)
 		{
 			throw new \SendmailFailedException('Failed sending email through sendmail.');
 		}
