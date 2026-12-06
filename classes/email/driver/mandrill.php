@@ -211,8 +211,10 @@ class Email_Driver_Mandrill extends \Email_Driver
 		foreach ($list as $_list)
 		{
 			$rcpt = array_keys($this->{$_list});
-			\Arr::delete($this->rcpt_merge_vars, $rcpt);
-			\Arr::delete($this->rcpt_metadata, $rcpt);
+			foreach ($rcpt as $address)
+			{
+				unset($this->rcpt_merge_vars[$address], $this->rcpt_metadata[$address]);
+			}
 		}
 
 		return parent::clear_list($list);
